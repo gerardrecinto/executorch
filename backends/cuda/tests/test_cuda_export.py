@@ -708,6 +708,36 @@ class TestCudaExport(unittest.TestCase):
         edge_program_manager = self._export_to_cuda_with_lower(module, inputs)
         self.assertIsNotNone(edge_program_manager, "Simple add operation export failed")
 
+    @unittest.skipIf(
+        torch.version.hip is not None,
+        "loads through the Python runtime, which the ROCm build does not include",
+    )
+    def test_tensor_filled_in_slices_feeding_another(self):
+        """A tensor filled in slices that feeds a slice of another one compiles
+        and runs."""
+
+        class FillInSlices(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.b = torch.nn.Parameter(torch.randn(4, 3))
+                self.d = torch.nn.Parameter(torch.randn(4, 3))
+                self.w = torch.nn.Parameter(torch.randn(6, 3))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                first = torch.empty(2, 6, device=x.device)
+                first[:, :3] = x @ self.b
+                first[:, 3:] = x @ self.d
+                second = torch.empty(2, 6, device=x.device)
+                second[:, :3] = first @ self.w
+                second[:, 3:] = x @ self.d
+                return second
+
+        module = FillInSlices().eval()
+        x = torch.randn(2, 4)
+        program = self._export_to_cuda_with_lower(module, (x,)).to_executorch()
+        (output,) = _execute(program, "forward", [x])
+        torch.testing.assert_close(output.cpu(), module(x), rtol=1e-3, atol=1e-3)
+
     def test_grouped_mm_export(self):
         """A grouped GEMM lowers below sm_90, where Inductor offers its
         Triton template only from sm_90 and this backend allows no ATen
