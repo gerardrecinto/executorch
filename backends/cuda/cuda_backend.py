@@ -2089,14 +2089,18 @@ class CudaBackend(AotiBackend, BackendDetails):
             # Use TRITON backend for convolution operations tuning only to avoid using operators in libtorch
             "max_autotune_conv_backends": "TRITON",
             "aot_inductor.emit_multi_arch_kernel": emit_multi_arch_kernel,
-            # This pass leaves the nodes it adds without fake values. From
-            # torch 2.16 the metadata update after it reads them, so the
-            # compile fails when a tensor filled in slices feeds a slice of
-            # another one, as in SmolVLA's rotary embedding
-            # (https://github.com/pytorch/pytorch/pull/210173).
-            # TODO: remove once the pinned torch has that fix.
-            "disabled_passes": "slice_scatter_chunking",
         }
+        # Inductor's slice_scatter_chunking pass leaves the nodes it adds
+        # without fake values. From torch 2.16 the fake tensor update after it
+        # reads them, so the compile fails when a tensor filled in slices feeds
+        # a slice of another one, as in SmolVLA's rotary embedding
+        # (https://github.com/pytorch/pytorch/pull/210173).
+        # TODO: remove once every torch the repo installs has that fix.
+        disabled_passes = torch._inductor.config.disabled_passes
+        if "SLICE_SCATTER_CHUNKING" not in disabled_passes.upper():
+            options["disabled_passes"] = ",".join(
+                filter(None, (disabled_passes, "slice_scatter_chunking"))
+            )
 
         # Parse compile_specs to check for platform
 

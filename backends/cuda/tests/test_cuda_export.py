@@ -226,6 +226,19 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
             uname.return_value.machine = "aarch64"
             self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
 
+    def test_slice_scatter_chunking_stays_off(self):
+        with torch._inductor.config.patch(disabled_passes=""):
+            options = CudaBackend.get_aoti_compile_options([])
+            self.assertEqual(options["disabled_passes"], "slice_scatter_chunking")
+        # Passes the caller turned off stay off.
+        with torch._inductor.config.patch(disabled_passes="PASS1"):
+            options = CudaBackend.get_aoti_compile_options([])
+            self.assertEqual(options["disabled_passes"], "PASS1,slice_scatter_chunking")
+        with torch._inductor.config.patch(disabled_passes="SLICE_SCATTER_CHUNKING"):
+            self.assertNotIn(
+                "disabled_passes", CudaBackend.get_aoti_compile_options([])
+            )
+
     def test_max_autotune_compile_spec(self):
         options = CudaBackend.get_aoti_compile_options(
             [CompileSpec(key="max_autotune", value=b"OFF")]
@@ -714,7 +727,8 @@ class TestCudaExport(unittest.TestCase):
     )
     def test_tensor_filled_in_slices_feeding_another(self):
         """A tensor filled in slices that feeds a slice of another one compiles
-        and runs."""
+        and runs. With Inductor's slice_scatter_chunking pass on, torch 2.16
+        fails to compile it (https://github.com/pytorch/pytorch/pull/210173)."""
 
         class FillInSlices(torch.nn.Module):
             def __init__(self) -> None:
