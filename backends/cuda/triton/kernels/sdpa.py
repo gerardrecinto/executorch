@@ -2592,7 +2592,9 @@ def plan(node: Node) -> ReplacementPlan:
         "sdpa",
         (
             Candidate(REGULAR_LOWERING),
-            Candidate("sdpa", None, label, kernel, node.args, dict(node.kwargs)),
+            Candidate(
+                "sdpa", None, label, kernel, node.args, dict(node.kwargs), strided=3
+            ),
         ),
         "sdpa",
         signature=f"scaled_dot_product_attention({node.name})",

@@ -446,6 +446,8 @@ fbcode_target(
     ],
     deps = [
         "//caffe2:torch",
+        "//executorch/exir:sym_util",
+        "//executorch/exir/dialects:lib",
     ],
 )
 

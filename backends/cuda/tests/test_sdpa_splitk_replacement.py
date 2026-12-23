@@ -13,8 +13,10 @@ regular lowering.
 """
 
 import importlib.util
+import itertools
 import logging
 import unittest
+from unittest import mock
 
 import torch
 import torch.nn as nn
@@ -391,6 +393,160 @@ class TestSDPAKernelSupportCheck(unittest.TestCase):
         (call,) = [n for n in graph_module.graph.nodes if n.op == "call_function"]
         self.assertIs(call.target, torch.ops.triton.sdpa)
         self.assertEqual((call.args, call.kwargs), (args, kwargs))
+
+
+class TestSDPAReadsViews(unittest.TestCase):
+    """The strides of q, k, v and the output of ``triton::sdpa``, without their
+    batch dim, on fake CUDA tensors, which compile nothing."""
+
+    # Heads split from a third of one projection.
+    SPLIT = (16, 192, 1)
+
+    def setUp(self):
+        if importlib.util.find_spec("triton") is None:
+            self.skipTest("Triton required")
+
+    def _edge_graph(self, attend, dynamic_shapes=None, tokens=5):
+        from executorch.backends.aoti.passes.replace_view_copy_with_view import (
+            ReplaceViewCopyWithViewPass,
+        )
+        from executorch.backends.cuda.tests.routing_test_utils import backend_graphs
+
+        class Model(nn.Module):
+            def forward(self, x):
+                return attend(x)
+
+        graph_module = backend_graphs(
+            Model,
+            lambda: torch.randn(2, tokens, 192, dtype=torch.bfloat16),
+            dynamic_shapes=dynamic_shapes,
+            device="cpu",
+        )["to_edge_transform_and_lower"]
+        ReplaceViewCopyWithViewPass()(graph_module)
+        return graph_module
+
+    def _strides(self, *args, kernel="sdpa", **kwargs):
+        from executorch.backends.cuda.triton.replacement_pass import (
+            ReplaceEdgeOpWithTritonOpPass,
+        )
+
+        kernel = getattr(torch.ops.triton, kernel)
+        strides, metadata = [], []
+
+        class Run(torch.fx.Interpreter):
+            def run_node(self, node):
+                out = super().run_node(node)
+                if node.target is kernel:
+                    args, _ = self.fetch_args_kwargs_from_env(node)
+                    strides.extend(t.stride()[1:] for t in (*args[:3], out))
+                    nodes = (*node.args[:3], node)
+                    metadata.extend(n.meta["val"].stride()[1:] for n in nodes)
+                return out
+
+        graph_module = self._edge_graph(*args, **kwargs)
+        ReplaceEdgeOpWithTritonOpPass()(graph_module)
+        graph_module.graph.eliminate_dead_code()
+        inputs = [n for n in graph_module.graph.nodes if n.op == "placeholder"]
+        Run(graph_module).run(*(n.meta["val"] for n in inputs))
+        self.assertEqual(metadata, strides)
+        return strides
+
+    @staticmethod
+    def _split(x):
+        return [t.view(2, -1, 4, 16).transpose(1, 2) for t in x.chunk(3, dim=-1)]
+
+    def test_split_heads_are_not_copied(self):
+        def one_by_one(x):
+            q, k, v = self._split(x)
+            return k, F.scaled_dot_product_attention(q, k, v)
+
+        def unbound(x):
+            q, k, v = x.view(2, -1, 3, 4, 16).permute(2, 0, 3, 1, 4).unbind(0)
+            return F.scaled_dot_product_attention(q, k, v)
+
+        def selected(x):
+            qkv = x.view(2, -1, 3, 4, 16).permute(2, 0, 3, 1, 4)
+            return F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2])
+
+        def in_steps(x):
+            # The values of a head are neighbours only after the last step.
+            q, k, v = (
+                t.transpose(1, 2).reshape(2, 4, 16, -1).transpose(2, 3)
+                for t in x.split((64, 64, 64), dim=-1)
+            )
+            return F.scaled_dot_product_attention(q, k, v)
+
+        models = (one_by_one, unbound, selected, in_steps)
+        dynamic = ({1: torch.export.Dim("tokens", min=2, max=64)},)
+        for attend, shapes in itertools.product(models, (None, dynamic)):
+            with self.subTest(attend=attend.__name__, dynamic=shapes is not None):
+                strides = self._strides(attend, shapes)
+                self.assertEqual(strides[:3], [self.SPLIT] * 3)
+
+    def test_split_k_reads_views(self):
+        _require_splitk(self)
+
+        def decoded(x):
+            q, k, v = self._split(x)
+            return F.scaled_dot_product_attention(q[:, :, -1:], k, v)
+
+        strides = self._strides(decoded, tokens=256, kernel="sdpa_decode_splitk")
+        self.assertEqual(strides[:3], [self.SPLIT] * 3)
+
+    def test_heads_with_gaps_are_copied(self):
+        def every_second_value(x):
+            q, k, v = (
+                t.view(2, 5, 4, 8, 2)[..., 0].transpose(1, 2)
+                for t in x.chunk(3, dim=-1)
+            )
+            return F.scaled_dot_product_attention(q, k, v)
+
+        self.assertEqual(self._strides(every_second_value)[:3], [(40, 8, 1)] * 3)
+
+    def test_views_with_large_offsets_stay_copies(self):
+        """The kernels compute offsets in int32."""
+        from executorch.backends.cuda.triton import routing
+
+        def attend(x):
+            return F.scaled_dot_product_attention(*self._split(x))
+
+        copies = (80, 16, 1)
+        # 2 batches of these many tokens, 192 values each, are just under 2**31.
+        most = 2**31 // 384
+        for dim, strides in (
+            (torch.export.Dim("tokens", min=2, max=most), self.SPLIT),
+            (torch.export.Dim("tokens", min=2, max=most + 1), copies),
+            # Without a maximum the example's size counts, as in memory planning.
+            (torch.export.Dim.AUTO, self.SPLIT),
+        ):
+            with self.subTest(dim=dim):
+                self.assertEqual(self._strides(attend, ({1: dim},))[:3], [strides] * 3)
+        # A length that the program computes can be without a bound.
+        with mock.patch.object(routing, "eval_upper_bound", side_effect=RuntimeError):
+            self.assertEqual(self._strides(attend)[:3], [copies] * 3)
+
+    def test_only_a_whole_replacement_changes_the_graph(self):
+        from executorch.backends.cuda.triton import routing
+        from executorch.backends.cuda.triton.kernels.sdpa import plan as plan_sdpa
+
+        def joined(x):
+            y = F.scaled_dot_product_attention(*self._split(x))
+            return y.transpose(1, 2)
+
+        graph = self._edge_graph(joined).graph
+        node = next(n for n in graph.nodes if "scaled_dot" in n.name)
+
+        def state():
+            return [(n.format_node(), id(n.meta.get("val"))) for n in graph.nodes]
+
+        before = state()
+        plan = plan_sdpa(node)
+        self.assertEqual(state(), before)
+        with mock.patch.object(
+            torch.fx.Node, "replace_input_with", side_effect=OSError
+        ):
+            routing.replace(graph, node, plan, plan.candidate("sdpa"))
+        self.assertEqual(state(), before)
 
 
 if __name__ == "__main__":

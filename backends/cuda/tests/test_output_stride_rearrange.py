@@ -19,8 +19,10 @@ Usage:
 """
 
 import contextlib
+import copy
 import glob
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -333,6 +335,48 @@ class _HostFlag(nn.Module):
         return (picked,)
 
 
+class _ReturnedKeys(nn.Module):
+    """Returns split heads that attention reads too."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(64, 64, dtype=torch.bfloat16)
+
+    def forward(self, x):
+        k = self.proj(x).view(2, -1, 4, 16).transpose(1, 2)
+        return k, F.scaled_dot_product_attention(k, k, k)
+
+
+class _ShiftedKeys(nn.Module):
+    """Attention reads a buffer through a transpose, then the call writes the
+    buffer."""
+
+    def __init__(self):
+        super().__init__()
+        keys = torch.randn(2, 8, 4, 16, dtype=torch.bfloat16)
+        self.register_buffer("keys", keys, persistent=False)
+
+    def forward(self, x):
+        k = self.keys.transpose(1, 2)
+        y = F.scaled_dot_product_attention(x.transpose(1, 2), k, k)
+        self.keys.copy_(torch.cat((self.keys[:, 1:], x), 1))
+        return (y,)
+
+
+class _DecodedToken(nn.Module):
+    """The last token attends to enough tokens for the split-K kernel."""
+
+    def __init__(self):
+        super().__init__()
+        self.qkv = nn.Linear(64, 192, dtype=torch.bfloat16)
+
+    def forward(self, x):
+        q, k, v = (
+            t.view(2, -1, 4, 16).transpose(1, 2) for t in self.qkv(x).chunk(3, -1)
+        )
+        return (F.scaled_dot_product_attention(q[:, :, -1:], k, v),)
+
+
 class _Double(nn.Module):
     def __init__(self, memory_format):
         super().__init__()
@@ -375,7 +419,9 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
         if torch.version.hip is not None:
             raise unittest.SkipTest("CUDA graphs are not supported on ROCm")
 
-    def _run_with_cuda_graph(self, module, example, inputs, dynamic_shapes=None):
+    def _run_with_cuda_graph(
+        self, module, example, inputs, dynamic_shapes=None, every_output=False
+    ):
         from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
         from executorch.backends.cuda.tests.routing_test_utils import (
             static_routing_compile_specs,
@@ -397,6 +443,8 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
             pte = os.path.join(tmpdir, "model.pte")
             with open(pte, "wb") as f:
                 program.write_to_file(f)
+            with open(pte, "rb") as f:
+                self.kernels = set(re.findall(rb"(?:triton|_sdpa)_\w+", f.read()))
             program.write_tensor_data_to_file(tmpdir)
             ptd = glob.glob(os.path.join(tmpdir, "*.ptd"))[0]
             runtime.backend_registry.set_option("CudaBackend", {option: "forward"})
@@ -408,10 +456,16 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
             for x in inputs:
                 args = x if isinstance(x, tuple) else (x,)
                 try:
-                    results.append(method.execute(list(args))[0])
+                    outputs = method.execute(list(args))
+                    results.append(outputs if every_output else outputs[0])
                 except RuntimeError as e:
                     results.append(e)
         return results
+
+    def _copies_of_heads(self):
+        """The kernels of the last program that only copy a transpose."""
+        name = re.compile(rb"triton_poi_.*(permute|transpose)")
+        return [k for k in self.kernels if name.match(k)]
 
     def _assert_matches_eager(self, module, x, out):
         self.assertIsInstance(out, torch.Tensor)
@@ -519,6 +573,31 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
             with self.subTest(call=i):
                 self.assertIsInstance(out, torch.Tensor)
                 torch.testing.assert_close(out, module(*args))
+
+    def test_attention_reads_views_in_a_graph(self):
+        # A result with other strides runs without a graph, so heads that are
+        # returned too stay a copy. A view of a buffer is read before the write.
+        for make, shape in (
+            (_ReturnedKeys, (2, 5, 64)),
+            (_ShiftedKeys, (2, 1, 4, 16)),
+            (_DecodedToken, (2, 256, 64)),
+        ):
+            torch.manual_seed(0)
+            module = make().cuda().eval()
+            eager = copy.deepcopy(module)
+            inputs = [torch.randn(shape, dtype=torch.bfloat16) for _ in range(7)]
+            with _RuntimeLog() as log:
+                outputs = self._run_with_cuda_graph(
+                    module, (inputs[0].cuda(),), inputs, every_output=True
+                )
+            self.assertIn("captured and instantiated for 'forward'", log.text)
+            self.assertEqual(bool(self._copies_of_heads()), make is _ReturnedKeys)
+            split_k = any(b"splitk" in k for k in self.kernels)
+            self.assertEqual(split_k, make is _DecodedToken)
+            for i, (x, outs) in enumerate(zip(inputs, outputs)):
+                with self.subTest(module=make.__name__, call=i), torch.no_grad():
+                    expected = [t.cpu() for t in eager(x.cuda())]
+                    torch.testing.assert_close(outs, expected, atol=2e-2, rtol=2e-2)
 
     def test_mask_retry_updates_state_once(self):
         # The capture call runs again without a graph, so its update to the
