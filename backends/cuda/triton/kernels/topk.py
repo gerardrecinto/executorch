@@ -11,8 +11,11 @@ Replaces aten.topk with a Triton implementation so the op is compiled
 directly into the AOTInductor .so (no C++ fallback shim needed).
 
 One program loads each row into a single thread block. Sorted output uses
-iterative argmax/argmin. Unsorted float32 output uses the CUDA radix cutoff
-and preserves ATen's gather order.
+iterative argmax/argmin for a small k and sorts (value, index) keys otherwise.
+The iterative form treats NaN as +inf and -0 as 0. The sort ranks NaN above +inf
+and 0 above -0.
+Unsorted float32 output uses the CUDA radix cutoff and preserves ATen's gather
+order.
 """
 
 import torch
@@ -30,6 +33,10 @@ from torch.library import triton_op, wrap_triton
 
 # A row must fit in one Triton thread block.
 MAX_TOPK_WIDTH = 4096
+
+# From here on 1 sort takes less time than k searches, or about the same. The order
+# of NaN and of zeros changes here too, and test_sorted_large_k depends on it.
+MIN_SORT_K = 8
 
 
 def _next_power_of_2(x: int) -> int:
@@ -106,6 +113,42 @@ def _topk_kernel(
         tl.store(out_i_ptr + j, arg)
 
         consumed = consumed | (idxs == arg)
+
+
+@triton.jit
+def _topk_sort_kernel(
+    X,
+    OUT_V,
+    OUT_I,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOP_BLOCK: tl.constexpr,
+    LARGEST: tl.constexpr,
+):
+    """One program per row, which sorts the row as 64-bit (value, index) keys."""
+    row = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK)
+    valid = lanes < N
+    vals = tl.load(X + row * N + lanes, mask=valid, other=0.0).to(tl.float32)
+    # Integers in the order of the values. NaN is the largest, whatever its sign, as
+    # in torch.topk on the CPU.
+    bits = vals.to(tl.int32, bitcast=True)
+    order = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+    order = tl.where(vals != vals, 0x7FFFFFFF, order)
+    # Equal values: the smallest index first.
+    tie = BLOCK - 1 - lanes if LARGEST else lanes
+    keys = (order.to(tl.int64) << 32) | tie.to(tl.int64)
+    last: tl.constexpr = -(2**63) if LARGEST else 2**63 - 1
+    keys = tl.topk(tl.where(valid, keys, last), TOP_BLOCK, descending=LARGEST)
+
+    tie = keys & 0xFFFFFFFF
+    index = BLOCK - 1 - tie if LARGEST else tie
+    slots = tl.arange(0, TOP_BLOCK)
+    # The keys lost the bits of a NaN, so the values come from the row.
+    top = tl.load(X + row * N + index, mask=slots < K)
+    tl.store(OUT_V + row * K + slots, top, mask=slots < K)
+    tl.store(OUT_I + row * K + slots, index, mask=slots < K)
 
 
 @triton.jit
@@ -226,8 +269,10 @@ def topk(
     BLOCK = _next_power_of_2(N)
 
     grid = (num_rows,)
-    if not sorted and self.dtype == torch.float32:
-        wrap_triton(_unsorted_f32_topk_kernel)[grid](
+    unsorted = not sorted and self.dtype == torch.float32
+    if unsorted or k >= MIN_SORT_K:
+        kernel = _unsorted_f32_topk_kernel if unsorted else _topk_sort_kernel
+        wrap_triton(kernel)[grid](
             x_flat,
             values,
             indices,

@@ -179,6 +179,38 @@ class TestTopK(unittest.TestCase):
                     f"{desc}: indices mismatch",
                 )
 
+    def test_sorted_large_k(self):
+        """The order of torch.topk from k = 8 on, where the kernel sorts the row."""
+        torch.manual_seed(0)
+        inf, nan = float("inf"), float("nan")
+        zeros, noise = torch.tensor([-0.0, 0.0]), torch.randn(100)
+        cases = {
+            # 0 ranks above -0 and takes the last place.
+            "signed zeros": (
+                torch.cat([torch.arange(1.0, 300.0), zeros, -torch.arange(1.0, 724.0)]),
+                300,
+            ),
+            # The kernel pads the row to 1024, and no value here is above 0.
+            "padded row": (-torch.rand(1000), 300),
+            "NaN above inf": (torch.tensor([inf, -nan, 3, 2, 1, -1, -2, -inf]), 8),
+            # Below k = 33 torch.topk gives equal values in any order.
+            "equal values": (torch.arange(100.0) // 10, 50),
+            "bfloat16": (noise.bfloat16(), 50),
+            "float16": (noise.half(), 50),
+        }
+        for name, (row, k) in cases.items():
+            for largest in (True, False):
+                with self.subTest(name, largest=largest):
+                    x = torch.stack([row, row.flip(0)]).cuda()
+                    x = x if largest else -x
+                    vals, idx = triton_topk(x, k, largest=largest)
+                    ref_vals, ref_idx = torch.topk(x, k, largest=largest)
+                    self.assertTrue(torch.equal(idx, ref_idx))
+                    # As bytes: NaN is not equal to itself, and 0 is equal to -0.
+                    self.assertTrue(
+                        torch.equal(vals.view(torch.uint8), ref_vals.view(torch.uint8))
+                    )
+
     def test_empty_dimension(self):
         """N=0 with k=0 returns empty tensors (matches torch.topk)."""
         x = torch.empty(4, 0, dtype=torch.bfloat16, device="cuda")
