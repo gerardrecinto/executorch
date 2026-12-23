@@ -366,13 +366,15 @@ class _ShiftedKeys(nn.Module):
 class _Attention(nn.Module):
     """Heads split from one projection and joined for the next layer."""
 
-    def __init__(self, last):
+    def __init__(self, last, heads):
         super().__init__()
         self.qkv = nn.Linear(64, 192, dtype=torch.bfloat16)
         self.last = last(64, 64, dtype=torch.bfloat16)
+        self.heads = heads
 
     def forward(self, x):
-        qkv = self.qkv(x).view(2, -1, 3, 4, 16).permute(2, 0, 3, 1, 4)
+        qkv = self.qkv(x).view(2, -1, 3, self.heads, 64 // self.heads)
+        qkv = qkv.permute(2, 0, 3, 1, 4)
         y = F.scaled_dot_product_attention(*qkv.unbind(0))
         return self.last(y.transpose(1, 2).reshape(2, -1, 64))
 
@@ -616,14 +618,15 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
     def test_attention_copies_no_heads_in_a_graph(self):
         tokens = torch.export.Dim("tokens", min=2, max=64)
         # Inductor can fuse the copy that joins the heads into the next matrix
-        # product, so the last program ends without a product.
-        for last, dynamic_shapes in (
-            (nn.Linear, None),
-            (nn.Linear, ({1: tokens},)),
-            (nn.Identity, None),
+        # product, so the last programs end without a product.
+        for last, heads, dynamic_shapes in (
+            (nn.Linear, 4, None),
+            (nn.Linear, 4, ({1: tokens},)),
+            (nn.Identity, 4, None),
+            (nn.Identity, 32, None),
         ):
             torch.manual_seed(0)
-            module = _Attention(last).cuda().eval()
+            module = _Attention(last, heads).cuda().eval()
             # A program for any length sees a new one at the capture.
             first = 5 if dynamic_shapes is None else 3
             inputs = [
@@ -637,7 +640,7 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
             self.assertIn("captured and instantiated for 'forward'", log.text)
             self.assertEqual(self._copies_of_heads(), [])
             for i, (x, out) in enumerate(zip(inputs, outputs)):
-                with self.subTest(dynamic=dynamic_shapes is not None, call=i):
+                with self.subTest(heads=heads, dynamic=dynamic_shapes, call=i):
                     with torch.no_grad():
                         expected = module(x.cuda()).cpu()
                     torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)

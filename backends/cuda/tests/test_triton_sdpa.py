@@ -87,6 +87,8 @@ _EXHAUSTIVE = os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
 # Head dimensions: power-of-2 and non-power-of-2
 HEAD_DIMS_POW2 = [64, 128, 256]
 HEAD_DIMS_NON_POW2 = [80, 96]
+# tl.dot needs 16 values, so the kernel for the non-power-of-2 dims takes these too.
+HEAD_DIMS_PADDED = [1, 2, 4, 8, *HEAD_DIMS_NON_POW2]
 
 # Sequence length pairs (seqlen_q, seqlen_kv) adapted from FlashAttention
 SEQLEN_PAIRS_BASIC = [
@@ -165,9 +167,10 @@ class TestTritonSdpa(unittest.TestCase):
 
     def test_mha_bool_mask(self):
         """MHA with explicit bool attention mask."""
-        B, H, D = 1, 4, 64
-        for Lq, Lk in [(4, 128), (64, 64), (1, 256)]:
-            with self.subTest(Lq=Lq, Lk=Lk):
+        B, H = 1, 4
+        lengths = [(4, 128), (64, 64), (1, 256)]
+        for D, (Lq, Lk) in itertools.product((2, 8, 64), lengths):
+            with self.subTest(D=D, Lq=Lq, Lk=Lk):
                 torch.manual_seed(42)
                 q = torch.randn(B, H, Lq, D, dtype=torch.bfloat16, device="cuda")
                 k = torch.randn(B, H, Lk, D, dtype=torch.bfloat16, device="cuda")
@@ -185,7 +188,7 @@ class TestTritonSdpa(unittest.TestCase):
 
     def test_mha_non_pow2_head_dim(self):
         """MHA with non-power-of-2 head dimensions."""
-        for D in HEAD_DIMS_NON_POW2:
+        for D in HEAD_DIMS_PADDED:
             for Lq, Lk in [(1, 64), (4, 128), (64, 64), (128, 128)]:
                 if Lq > Lk:
                     continue
@@ -204,7 +207,7 @@ class TestTritonSdpa(unittest.TestCase):
 
     def test_mha_non_pow2_causal(self):
         """MHA with non-pow2 head dim and causal masking."""
-        for D in HEAD_DIMS_NON_POW2:
+        for D in HEAD_DIMS_PADDED:
             for L in [64, 128]:
                 with self.subTest(D=D, L=L):
                     B, H = 1, 4
@@ -425,7 +428,7 @@ class TestTritonSdpa(unittest.TestCase):
 
     def test_gqa_non_pow2_head_dim(self):
         """GQA with non-power-of-2 head dimensions."""
-        for D in HEAD_DIMS_NON_POW2:
+        for D in HEAD_DIMS_PADDED:
             for Lq, Lk in [(1, 128), (4, 200), (64, 64)]:
                 with self.subTest(D=D, Lq=Lq, Lk=Lk):
                     B, H_q, H_kv = 1, 8, 2
@@ -682,7 +685,6 @@ class TestTritonSdpa(unittest.TestCase):
         layer case: a prefill chunk of L_q new queries over a kv_len-long
         context in a large flat buffer).
         """
-        D = 128  # head_dim (pow2)
         B = 1
         # (H_q, H_kv, L_q, kv_len, L_kv_buffer)
         shapes = [
@@ -690,9 +692,10 @@ class TestTritonSdpa(unittest.TestCase):
             (16, 2, 64, 200, 256),  # later chunk: L_q < kv_len < buffer
             (8, 2, 32, 96, 512),  # smaller chunk, larger buffer
             (4, 4, 64, 64, 128),  # MHA square
+            (16, 2, 1, 300, 512),  # one token: split-K for D=128, padded for D=8
         ]
-        for H_q, H_kv, Lq, kv_len, Lk in shapes:
-            with self.subTest(H_q=H_q, H_kv=H_kv, Lq=Lq, kv_len=kv_len, Lk=Lk):
+        for D, (H_q, H_kv, Lq, kv_len, Lk) in itertools.product((8, 128), shapes):
+            with self.subTest(D=D, H_q=H_q, H_kv=H_kv, Lq=Lq, kv_len=kv_len, Lk=Lk):
                 torch.manual_seed(0)
                 q = torch.randn(B, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
                 k = torch.randn(B, H_kv, Lk, D, dtype=torch.bfloat16, device="cuda")

@@ -78,9 +78,9 @@ def _visible_mask_scenarios(args) -> list[bool]:
     return [True] * len(_kv_len_scenarios(args))
 
 
-def _is_power_of_2(n: int) -> bool:
-    """Check if n is a power of 2."""
-    return n > 0 and (n & (n - 1)) == 0
+def _is_tile_size(n: int) -> bool:
+    """Whether ``tl.dot`` can use tiles of n values: a power of 2, at least 16."""
+    return n >= 16 and (n & (n - 1)) == 0
 
 
 # KV length at/above which split-K attention is used instead of the standard
@@ -288,7 +288,7 @@ def _validate_qkv_shapes(
         )
     # Heads that are not a power of 2 must fit in one tile, and
     # _next_power_of_2 caps the tile at 256.
-    if not _is_power_of_2(D_q) and _next_power_of_2(D_q) < D_q:
+    if not _is_tile_size(D_q) and _next_power_of_2(D_q) < D_q:
         raise RuntimeError(
             "Head dimensions that are not a power of 2 must be at most "
             f"{_next_power_of_2(D_q)}; got D={D_q}."
@@ -302,7 +302,7 @@ def _validate_qkv_shapes(
 
 
 # ==============================================================================
-# Non-power-of-2 HEAD_DIM kernel
+# Padded HEAD_DIM kernel
 # ==============================================================================
 @triton.jit
 def _sdpa_fwd_kernel_non_pow2(
@@ -349,7 +349,7 @@ def _sdpa_fwd_kernel_non_pow2(
     MASK_IS_CAUSAL: tl.constexpr = False,
 ):
     """
-    SDPA forward kernel for non-power-of-2 HEAD_DIM.
+    SDPA forward kernel for a HEAD_DIM that is not a tile size.
     Uses dynamic masking to handle arbitrary head dimensions.
 
     PACK_GQA: when True, multiple Q heads sharing the same KV head are
@@ -1225,7 +1225,7 @@ def _launch_non_pow2_kernel(
     HAS_KV_LEN: bool = False,
     mask_is_causal: bool = False,
 ) -> None:
-    """Launch non-power-of-2 SDPA kernel with dynamic HEAD_DIM masking."""
+    """Launch padded SDPA kernel with dynamic HEAD_DIM masking."""
     stride_qb, stride_qh, stride_qm, stride_qd = query.stride()
     stride_kb, stride_kh, stride_kn, stride_kd = key.stride()
     stride_vb, stride_vh, stride_vn, stride_vd = value.stride()
@@ -1388,10 +1388,10 @@ def sdpa(
     mask_is_causal = is_causal and HAS_KV_LEN
     kernel_is_causal = is_causal and not mask_is_causal
 
-    # Split-K dispatch with a kv_len bound, power-of-2 head dimension, and a
+    # Split-K dispatch with a kv_len bound, power-of-2 head dimension >= 16, and a
     # large KV buffer. The legacy decode launcher remains isolated at L_q == 1;
     # the generalized launcher handles only verifier-sized query blocks.
-    if HAS_KV_LEN and _is_power_of_2(D) and L_kv >= _SPLITK_LKV_THRESHOLD:
+    if HAS_KV_LEN and _is_tile_size(D) and L_kv >= _SPLITK_LKV_THRESHOLD:
         if L_q == 1:
             _launch_decode_splitk(
                 query,
@@ -1439,7 +1439,7 @@ def sdpa(
             )
             return out
 
-    if _is_power_of_2(D):
+    if _is_tile_size(D):
         _launch_pow2_kernel(
             query,
             key,
@@ -1919,9 +1919,9 @@ def sdpa_decode_splitk(
             raise RuntimeError(
                 f"H_q must be divisible by H_kv; got H_q={H_q}, H_kv={H_kv}"
             )
-        if not _is_power_of_2(D):
+        if not _is_tile_size(D):
             raise RuntimeError(
-                f"sdpa_decode_splitk requires power-of-2 head dim; got D={D}"
+                f"sdpa_decode_splitk requires power-of-2 head dim >= 16; got D={D}"
             )
 
     num_groups = H_q // H_kv
@@ -2459,9 +2459,9 @@ def sdpa_small_query_splitk(
             raise RuntimeError(
                 f"H_q must be divisible by H_kv; got H_q={H_q}, H_kv={H_kv}"
             )
-        if not _is_power_of_2(D):
+        if not _is_tile_size(D):
             raise RuntimeError(
-                f"sdpa_small_query_splitk requires power-of-2 head dim; got D={D}"
+                f"sdpa_small_query_splitk requires power-of-2 head dim >= 16; got D={D}"
             )
 
     num_groups = H_q // H_kv
@@ -2544,8 +2544,7 @@ def _pick_kernel(node: Node):
         and L_q == 1
         and isinstance(L_kv, int)
         and L_kv >= _SPLITK_LKV_THRESHOLD
-        and D > 0
-        and (D & (D - 1)) == 0  # power of 2
+        and _is_tile_size(D)
     ):
         return torch.ops.triton.sdpa_decode_splitk
 

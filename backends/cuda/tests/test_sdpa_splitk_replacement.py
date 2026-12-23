@@ -377,6 +377,17 @@ class TestSDPAKernelSupportCheck(unittest.TestCase):
                 self.assertEqual([c.name for c in plan.legal()], ["inductor", "sdpa"])
                 self.assertEqual(plan.static_choice, "sdpa")
 
+    def test_small_heads_do_not_use_split_k(self):
+        _require_splitk(self)
+        # Only the standard kernel pads them to the 16 values that tl.dot needs.
+        from executorch.backends.cuda.triton.kernels.sdpa import plan as plan_sdpa
+
+        node = self._sdpa_node((1, 2, 256, 8))
+        query = node.args[0]
+        query.meta["val"] = query.meta["val"][:, :, :1]
+        kernel = plan_sdpa(node).candidate("sdpa").kernel
+        self.assertIs(kernel, torch.ops.triton.sdpa)
+
     def test_the_replacement_keeps_the_call_arguments(self):
         from executorch.backends.cuda.triton.replacement_pass import (
             ReplaceEdgeOpWithTritonOpPass,
