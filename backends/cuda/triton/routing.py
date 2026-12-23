@@ -200,6 +200,9 @@ def replace(
             args = (*views, *choice.args[choice.strided :])
             new_node = graph.call_function(choice.kernel, args, choice.kwargs)
         new_node.meta = node.meta.copy()
+        if choice.strided:
+            args, kwargs = map_arg((args, choice.kwargs), lambda n: n.meta["val"])
+            new_node.meta["val"] = choice.kernel(*args, **kwargs)
         for user in saved:
             user.replace_input_with(node, new_node)
         graph.erase_node(node)

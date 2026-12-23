@@ -363,6 +363,20 @@ class _ShiftedKeys(nn.Module):
         return (y,)
 
 
+class _Attention(nn.Module):
+    """Heads split from one projection and joined for the next layer."""
+
+    def __init__(self, last):
+        super().__init__()
+        self.qkv = nn.Linear(64, 192, dtype=torch.bfloat16)
+        self.last = last(64, 64, dtype=torch.bfloat16)
+
+    def forward(self, x):
+        qkv = self.qkv(x).view(2, -1, 3, 4, 16).permute(2, 0, 3, 1, 4)
+        y = F.scaled_dot_product_attention(*qkv.unbind(0))
+        return self.last(y.transpose(1, 2).reshape(2, -1, 64))
+
+
 class _DecodedToken(nn.Module):
     """The last token attends to enough tokens for the split-K kernel."""
 
@@ -598,6 +612,35 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
                 with self.subTest(module=make.__name__, call=i), torch.no_grad():
                     expected = [t.cpu() for t in eager(x.cuda())]
                     torch.testing.assert_close(outs, expected, atol=2e-2, rtol=2e-2)
+
+    def test_attention_copies_no_heads_in_a_graph(self):
+        tokens = torch.export.Dim("tokens", min=2, max=64)
+        # Inductor can fuse the copy that joins the heads into the next matrix
+        # product, so the last program ends without a product.
+        for last, dynamic_shapes in (
+            (nn.Linear, None),
+            (nn.Linear, ({1: tokens},)),
+            (nn.Identity, None),
+        ):
+            torch.manual_seed(0)
+            module = _Attention(last).cuda().eval()
+            # A program for any length sees a new one at the capture.
+            first = 5 if dynamic_shapes is None else 3
+            inputs = [
+                torch.randn(2, n, 64, dtype=torch.bfloat16)
+                for n in [first] * 3 + [5] * 4
+            ]
+            with _RuntimeLog() as log:
+                outputs = self._run_with_cuda_graph(
+                    module, (inputs[-1].cuda(),), inputs, dynamic_shapes
+                )
+            self.assertIn("captured and instantiated for 'forward'", log.text)
+            self.assertEqual(self._copies_of_heads(), [])
+            for i, (x, out) in enumerate(zip(inputs, outputs)):
+                with self.subTest(dynamic=dynamic_shapes is not None, call=i):
+                    with torch.no_grad():
+                        expected = module(x.cuda()).cpu()
+                    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
 
     def test_mask_retry_updates_state_once(self):
         # The capture call runs again without a graph, so its update to the

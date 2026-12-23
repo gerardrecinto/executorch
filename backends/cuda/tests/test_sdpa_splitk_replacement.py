@@ -483,6 +483,34 @@ class TestSDPAReadsViews(unittest.TestCase):
                 strides = self._strides(attend, shapes)
                 self.assertEqual(strides[:3], [self.SPLIT] * 3)
 
+    def test_joined_heads_are_not_copied(self):
+        def joined(x):
+            y = F.scaled_dot_product_attention(*self._split(x))
+            return y.transpose(1, 2).reshape(2, -1, 64)
+
+        def tokens_first(x):
+            # As nn.MultiheadAttention does.
+            q, k, v = (
+                t.reshape(2, 20, 16).transpose(0, 1).reshape(5, 4, 2, 16)
+                for t in x.chunk(3, dim=-1)
+            )
+            y = F.scaled_dot_product_attention(q, k, v)
+            return y.permute(2, 0, 1, 3).reshape(2, 5, 64)
+
+        def returned_too(x):
+            y = F.scaled_dot_product_attention(*self._split(x))
+            return y, y.transpose(1, 2).reshape(2, -1, 64)
+
+        for attend, strides in (
+            # The order of the query.
+            (joined, (16, 64, 1)),
+            (tokens_first, (16, 320, 1)),
+            # Contiguous for a reader that does not transpose.
+            (returned_too, (80, 16, 1)),
+        ):
+            with self.subTest(attend=attend.__name__):
+                self.assertEqual(self._strides(attend)[3], strides)
+
     def test_split_k_reads_views(self):
         _require_splitk(self)
 

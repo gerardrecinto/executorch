@@ -46,6 +46,7 @@ from executorch.backends.cuda.triton.routing import (
     regular_only,
     ReplacementPlan,
 )
+from executorch.exir.dialects._ops import ops as exir_ops
 from torch.fx import Node
 from torch.library import triton_op, wrap_triton
 
@@ -1314,6 +1315,7 @@ def sdpa(
     scale: float = 0.0,
     enable_gqa: bool = False,
     kv_len: Optional[torch.Tensor] = None,
+    output_like_query: bool = False,
 ) -> torch.Tensor:
     """
     Triton fused Scaled Dot-Product Attention with GQA pack optimization.
@@ -1342,6 +1344,7 @@ def sdpa(
             the loop runs over the full ``L_kv`` (original behavior). Supplying
             it for an L_q==1 decode with a large buffer also routes through the
             split-K flash-decoding kernel for occupancy.
+        output_like_query: dense in the dim order of ``query``. Ignored with ``kv_len``.
     Returns:
         Output tensor [B, H_q, L_q, D], dtype torch.bfloat16
     """
@@ -1359,7 +1362,10 @@ def sdpa(
             "For non-square causal attention, pass kv_len."
         )
 
-    out = torch.empty((B, H_q, L_q, D), device=query.device, dtype=query.dtype)
+    if output_like_query and kv_len is None:
+        out = torch.empty_like(query)
+    else:
+        out = torch.empty((B, H_q, L_q, D), device=query.device, dtype=query.dtype)
     sm_scale = 1.0 / math.sqrt(D) if scale == 0.0 else scale
     HAS_MASK, Mask_ptr, stride_mb, stride_mq, stride_mk = _prepare_mask_params(
         attn_mask, B, L_q, L_kv
@@ -1499,6 +1505,7 @@ def _sdpa_abstract(
     scale: float = 0.0,
     enable_gqa: bool = False,
     kv_len: Optional[torch.Tensor] = None,
+    output_like_query: bool = False,
 ) -> torch.Tensor:
     """
     Abstract/fake implementation for torch.export.
@@ -1509,6 +1516,8 @@ def _sdpa_abstract(
     # Validate kqv's shape and get the output shape
     B, H_q, _H_kv, L_q, _, D_q, _ = _validate_qkv_shapes(query, key, value, enable_gqa)
 
+    if output_like_query and kv_len is None:
+        return torch.empty_like(query)
     return torch.empty(B, H_q, L_q, D_q, dtype=query.dtype, device=query.device)
 
 
@@ -2577,6 +2586,12 @@ def _unsupported_reason(node: Node) -> Optional[str]:
     return None
 
 
+_TRANSPOSES = (
+    exir_ops.edge.aten.permute_copy.default,
+    exir_ops.edge.aten.transpose_copy.int,
+)
+
+
 def plan(node: Node) -> ReplacementPlan:
     """The replacement pass's preflight for ``scaled_dot_product_attention``:
     the Triton kernel ``_pick_kernel`` picks wherever it accepts the call."""
@@ -2585,16 +2600,18 @@ def plan(node: Node) -> ReplacementPlan:
         return regular_only("sdpa", reason)
     kernel = _pick_kernel(node)
     label = "SDPA"
+    kwargs = dict(node.kwargs)
     if kernel is torch.ops.triton.sdpa_decode_splitk:
         L_kv, D = node.args[1].meta["val"].shape[2:]
         label = f"split-K decode SDPA (L_kv={L_kv}, D={D})"
+    elif all(user.target in _TRANSPOSES for user in node.users):
+        # Joining the heads undoes the query's transpose, and then copies nothing.
+        kwargs["output_like_query"] = True
     return ReplacementPlan(
         "sdpa",
         (
             Candidate(REGULAR_LOWERING),
-            Candidate(
-                "sdpa", None, label, kernel, node.args, dict(node.kwargs), strided=3
-            ),
+            Candidate("sdpa", None, label, kernel, node.args, kwargs, strided=3),
         ),
         "sdpa",
         signature=f"scaled_dot_product_attention({node.name})",
