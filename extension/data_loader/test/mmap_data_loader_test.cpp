@@ -10,7 +10,10 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #if defined(__linux__)
@@ -336,6 +339,29 @@ TEST_F(MmapDataLoaderTest, FromMissingFileFails) {
       "/tmp/FILE_DOES_NOT_EXIST_EXECUTORCH_MMAP_LOADER_TEST");
   EXPECT_NE(mdl.error(), Error::Ok);
 }
+
+#ifdef _WIN32
+TEST_F(MmapDataLoaderTest, FromWidePathWithNonAsciiName) {
+  const std::string contents = "FILE_CONTENTS";
+  const std::filesystem::path path =
+      std::filesystem::temp_directory_path() / L"\u30e2\u30c7\u30eb.pte";
+  std::ofstream(path, std::ios::binary) << contents;
+
+  {
+    Result<MmapDataLoader> mdl = MmapDataLoader::from(path.c_str());
+    ASSERT_EQ(mdl.error(), Error::Ok);
+    Result<FreeableBuffer> fb = mdl->load(
+        /*offset=*/0,
+        contents.size(),
+        DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
+    ASSERT_EQ(fb.error(), Error::Ok);
+    EXPECT_EQ(0, std::memcmp(fb->data(), contents.data(), fb->size()));
+  }
+  std::filesystem::remove(path);
+
+  EXPECT_EQ(MmapDataLoader::from(path.c_str()).error(), Error::AccessFailed);
+}
+#endif // _WIN32
 
 // Tests that the move ctor works.
 TEST_F(MmapDataLoaderTest, MoveCtor) {
