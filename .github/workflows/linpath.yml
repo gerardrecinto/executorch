@@ -1,0 +1,21 @@
+name: linpath
+on: {push: {branches: [ci/linux-path]}}
+permissions: {contents: read}
+jobs:
+  cpp:
+    runs-on: ubuntu-24.04
+    steps:
+      - {uses: actions/checkout@v4, with: {submodules: recursive}}
+      - {uses: actions/setup-python@v5, with: {python-version: '3.12'}}
+      - run: |
+          pip install pyyaml numpy packaging setuptools zstd certifi torch --extra-index-url https://download.pytorch.org/whl/cpu
+          cmake . --preset linux -B out -DEXECUTORCH_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build out -j4 --target extension_data_loader_test
+          $(find out -name extension_data_loader_test -type f | head -1)
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - {uses: actions/checkout@v4, with: {submodules: recursive}}
+      - {uses: actions/setup-python@v5, with: {python-version: '3.12'}}
+      - run: ./install_executorch.sh && pip install pytest && mkdir ../x && cp runtime/test/test_runtime.py ../x/ && cd ../x && python -m pytest -q test_runtime.py
