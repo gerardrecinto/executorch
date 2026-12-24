@@ -58,6 +58,16 @@ class MmapDataLoader final : public executorch::runtime::DataLoader {
       const char* file_name,
       MlockConfig mlock_config = MlockConfig::UseMlock);
 
+#ifdef _WIN32
+  /**
+   * Same as above, for a wide path. On Windows the `char*` version reads the
+   * path in the ANSI code page, which can't represent every file name.
+   */
+  static executorch::runtime::Result<MmapDataLoader> from(
+      const wchar_t* file_name,
+      MlockConfig mlock_config = MlockConfig::UseMlock);
+#endif // _WIN32
+
   /// DEPRECATED: Use the lowercase `from()` instead.
   ET_DEPRECATED static executorch::runtime::Result<MmapDataLoader> From(
       const char* file_name,
@@ -107,6 +117,10 @@ class MmapDataLoader final : public executorch::runtime::DataLoader {
       void* buffer) const override;
 
  private:
+  /// Takes ownership of `fd`. A negative `fd` is reported using `errno`.
+  static executorch::runtime::Result<MmapDataLoader>
+  from_fd(int fd, const char* file_name, MlockConfig mlock_config);
+
   MmapDataLoader(
       int fd,
       size_t file_size,

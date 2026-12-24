@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -2986,8 +2987,10 @@ inline std::unique_ptr<DataLoader> loader_from_buffer(
 }
 
 inline std::unique_ptr<DataLoader> loader_from_file(const std::string& path) {
+  // Python passes UTF-8. This opens it as a wide path on Windows.
   Result<MmapDataLoader> res = MmapDataLoader::from(
-      path.c_str(), MmapDataLoader::MlockConfig::UseMlockIgnoreErrors);
+      std::filesystem::u8path(path).c_str(),
+      MmapDataLoader::MlockConfig::UseMlockIgnoreErrors);
   THROW_IF_ERROR(
       res.error(),
       "Failed to create MmapDataLoader from file %s, error: 0x%" PRIx32,

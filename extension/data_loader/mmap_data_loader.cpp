@@ -17,6 +17,13 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <c10/util/safe_numerics.h>
 #include <executorch/extension/data_loader/mman.h>
 #include <executorch/runtime/core/error.h>
@@ -80,19 +87,33 @@ MmapDataLoader::~MmapDataLoader() {
 Result<MmapDataLoader> MmapDataLoader::from(
     const char* file_name,
     MmapDataLoader::MlockConfig mlock_config) {
-  // Cache the page size.
-  long page_size = get_os_page_size();
-  if (page_size < 0) {
-    ET_LOG(Error, "Could not get page size: %s (%d)", ::strerror(errno), errno);
-    return Error::AccessFailed;
-  }
-  if ((page_size & ~(page_size - 1)) != page_size) {
-    ET_LOG(Error, "Page size 0x%ld is not a power of 2", page_size);
-    return Error::InvalidState;
-  }
-
   // Use open() instead of fopen() because mmap() needs a file descriptor.
-  int fd = ::open(file_name, kOpenFlags);
+  return from_fd(::open(file_name, kOpenFlags), file_name, mlock_config);
+}
+
+#ifdef _WIN32
+Result<MmapDataLoader> MmapDataLoader::from(
+    const wchar_t* file_name,
+    MmapDataLoader::MlockConfig mlock_config) {
+  int fd = ::_wopen(file_name, kOpenFlags);
+  const int open_errno = errno;
+
+  // The name is only used in log messages.
+  char name[1024];
+  if (::WideCharToMultiByte(
+          CP_UTF8, 0, file_name, -1, name, sizeof(name), nullptr, nullptr) ==
+      0) {
+    ::strcpy_s(name, "<long file name>");
+  }
+  errno = open_errno;
+  return from_fd(fd, name, mlock_config);
+}
+#endif // _WIN32
+
+Result<MmapDataLoader> MmapDataLoader::from_fd(
+    int fd,
+    const char* file_name,
+    MmapDataLoader::MlockConfig mlock_config) {
   if (fd < 0) {
     ET_LOG(
         Error,
@@ -101,6 +122,19 @@ Result<MmapDataLoader> MmapDataLoader::from(
         ::strerror(errno),
         errno);
     return Error::AccessFailed;
+  }
+
+  // Cache the page size.
+  long page_size = get_os_page_size();
+  if (page_size < 0) {
+    ET_LOG(Error, "Could not get page size: %s (%d)", ::strerror(errno), errno);
+    ::close(fd);
+    return Error::AccessFailed;
+  }
+  if ((page_size & ~(page_size - 1)) != page_size) {
+    ET_LOG(Error, "Page size 0x%ld is not a power of 2", page_size);
+    ::close(fd);
+    return Error::InvalidState;
   }
 
   // Cache the file size.

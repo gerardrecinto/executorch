@@ -117,6 +117,17 @@ class RuntimeTest(unittest.TestCase):
         outputs = method.execute(inputs)
         self.assertTrue(torch.allclose(outputs[0], inputs[0] + inputs[1]))
 
+    def test_load_program_from_non_ascii_path(self):
+        ep, inputs = create_program(ModuleAdd())
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            for name in ("models", "mod\u00e8les", "\u30e2\u30c7\u30eb"):
+                with self.subTest(name=ascii(name)):
+                    path = Path(tmp) / name / "model.pte"
+                    path.parent.mkdir()
+                    path.write_bytes(ep.buffer)
+                    method = Runtime.get().load_program(path).load_method("forward")
+                    self.assertTrue(torch.equal(method.execute(inputs)[0], sum(inputs)))
+
     def test_mutated_input_is_updated_in_place(self):
         # An unplanned input the method mutates is written where it lives. Its
         # write-back output is a copy by default, and shares the caller's
